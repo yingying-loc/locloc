@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>本地化QA检测工具 Pro+</title>
+
+<script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+
+<style>
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto;
+  background: linear-gradient(135deg, #eef2f7, #f9fbfd);
+  margin: 0;
+  padding: 40px;
+}
+
+.container {
+  max-width: 1000px;
+  margin: auto;
+  background: white;
+  border-radius: 16px;
+  padding: 30px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.08);
+}
+
+.issue {
+  border-radius: 12px;
+  background: #fafafa;
+  padding: 15px;
+  margin-top: 15px;
+  border-left: 4px solid #ff4d4f;
+}
+
+.diff-src { background: #ffd666; padding: 2px; }
+.diff-tgt { background: #ff4d4f; color: white; padding: 2px; }
+
+.stats {
+  margin-top: 20px;
+  padding: 10px;
+  background: #f0f5ff;
+  border-radius: 8px;
+}
+</style>
+</head>
+
+<body>
+
+<div class="container">
+<h2>🎮 本地化QA检测工具 Pro+</h2>
+
+<input type="file" id="fileInput">
+
+<select id="targetLang">
+<option value="英语">英语</option>
+<option value="日语">日语</option>
+<option value="韩语">韩语</option>
+<option value="俄语">俄语</option>
+<option value="德语">德语</option>
+<option value="法语">法语</option>
+<option value="西班牙语">西班牙语</option>
+<option value="越南语">越南语</option>
+<option value="泰语">泰语</option>
+</select>
+
+<br><br>
+<button onclick="processFile()">开始检测</button>
+<button onclick="exportCSV()">导出报告</button>
+
+<div id="stats"></div>
+<div id="result"></div>
+</div>
+
+<script>
+
+let globalResults = [];
+
+// ===== 膨胀规则 =====
+const expansionRules = {
+  "德语": { min: 0.6, max: 0.8, risk: "极高" },
+  "俄语": { min: 0.6, max: 0.8, risk: "极高" },
+  "法语": { min: 0.4, max: 0.6, risk: "高" },
+  "英语": { min: 0.2, max: 0.4, risk: "中" },
+  "西班牙语": { min: 0.2, max: 0.4, risk: "中" },
+  "泰语": { min: 0.2, max: 0.3, risk: "中" },
+  "越南语": { min: 0.3, max: 0.4, risk: "中高" },
+  "韩语": { min: 0.1, max: 0.2, risk: "低" },
+  "日语": { min: -0.1, max: 0.1, risk: "低" }
+};
+
+// ===== 基础提取 =====
+function extractTags(text) {
+  return text.match(/<[^>]+>/g) || [];
+}
+function extractPlaceholders(text) {
+  return text.match(/{.*?}|%[sd]/g) || [];
+}
+function extractNumbers(text) {
+  return text.match(/\d+/g) || [];
+}
+
+// ===== 膨胀检测 =====
+function checkExpansionAdvanced(source, target, lang) {
+  const rule = expansionRules[lang];
+  if (!rule) return null;
+
+  const ratio = (target.length - source.length) / source.length;
+
+  if (ratio > rule.max) {
+    return `文本膨胀过高(P1-${rule.risk})`;
+  }
+  if (ratio < rule.min) {
+    return `文本过短(P0-${rule.risk})`;
+  }
+  return null;
+}
+
+// ===== 语言特化 =====
+function runLanguageSpecificQA(target, lang) {
+  let issues = [];
+
+  if (lang === "俄语" && /[a-zA-Z]/.test(target)) {
+    issues.push("俄语混入英文(P0)");
+  }
+
+  if (lang === "法语" && !/\s[!?:;]/.test(target)) {
+    issues.push("法语标点空格错误(P1)");
+  }
+
+  if (lang === "西班牙语" && target.includes("?") && !target.includes("¿")) {
+    issues.push("缺少倒问号(P1)");
+  }
+
+  if (lang === "英语" && target[0] !== target[0]?.toUpperCase()) {
+    issues.push("英文未大写(P1)");
+  }
+
+  return issues;
+}
+
+// ===== UI风险 =====
+function getUIRisk(lang) {
+  return expansionRules[lang]?.risk || "未知";
+}
+
+// ===== diff =====
+function highlightDiff(source, target) {
+  let s="", t="";
+  let max = Math.max(source.length, target.length);
+  for (let i=0;i<max;i++){
+    let sc=source[i]||"", tc=target[i]||"";
+    if(sc!==tc){
+      s+=`<span class="diff-src">${sc}</span>`;
+      t+=`<span class="diff-tgt">${tc||"∅"}</span>`;
+    } else {
+      s+=sc; t+=tc;
+    }
+  }
+  return {source:s,target:t};
+}
+
+// ===== 主流程 =====
+function processFile() {
+  const file = document.getElementById("fileInput").files[0];
+  if (!file) return alert("请上传文件");
+
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    const data = new Uint8Array(e.target.result);
+    const wb = XLSX.read(data, { type: "array" });
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
+    runQA(rows);
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function runQA(rows) {
+  let results=[];
+  let p0=0,p1=0;
+  const baseLang="中文";
+  const targetLang=document.getElementById("targetLang").value;
+
+  rows.forEach((row,i)=>{
+    const source=row[baseLang];
+    const target=row[targetLang];
+    if(!source||!target) return;
+
+    let issues=[];
+
+    if(extractTags(source).join()!=extractTags(target).join()){
+      issues.push("标签不一致(P0)"); p0++;
+    }
+
+    if(extractPlaceholders(source).join()!=extractPlaceholders(target).join()){
+      issues.push("占位符错误(P1)"); p1++;
+    }
+
+    if(extractNumbers(source).join()!=extractNumbers(target).join()){
+      issues.push("数字错误(P1)"); p1++;
+    }
+
+    const exp = checkExpansionAdvanced(source,target,targetLang);
+    if(exp){ issues.push(exp); p1++; }
+
+    const langIssues = runLanguageSpecificQA(target,targetLang);
+    issues = issues.concat(langIssues);
+
+    if(issues.length>0){
+      const diff=highlightDiff(source,target);
+      results.push({
+        row:i+2,
+        issues:issues.join(", "),
+        source:diff.source,
+        target:diff.target
+      });
+    }
+  });
+
+  globalResults=results;
+
+  document.getElementById("stats").innerHTML=
+  `📊 总数:${rows.length} ❌问题:${results.length} 🔴P0:${p0} 🟠P1:${p1} UI风险:${getUIRisk(targetLang)}`;
+
+  let html="<h3>检测结果</h3>";
+  results.forEach(r=>{
+    html+=`
+    <div class="issue">
+    行:${r.row}<br>
+    问题:${r.issues}<br><br>
+    源:${r.source}<br>
+    目标:${r.target}
+    </div>`;
+  });
+
+  document.getElementById("result").innerHTML=html;
+}
+
+// ===== 导出 =====
+function exportCSV() {
+  if (!globalResults.length) return alert("无数据");
+
+  let csv="行号,问题\n";
+  globalResults.forEach(r=>{
+    csv+=`${r.row},"${r.issues}"\n`;
+  });
+
+  const blob=new Blob([csv]);
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download="QA报告.csv";
+  a.click();
+}
+
+</script>
+
+</body>
+</html>
